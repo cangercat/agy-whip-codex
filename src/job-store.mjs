@@ -180,6 +180,7 @@ const TRANSIENT_FILE_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", ...TRANSIENT_FILE_ERRORS]);
 const SIGNAL_WRITE_RETRY_ERRORS = new Set([...TRANSIENT_FILE_ERRORS, "EINTR", "EAGAIN", "EMFILE", "ENFILE"]);
 const FILE_WAIT = new Int32Array(new SharedArrayBuffer(4));
+const activeLocks = new Set();
 const RATE_LIMITS_FIELDS = ["primary", "secondary", "credits"];
 const RATE_LIMITS_LOCK_WAIT_MS = 500;
 
@@ -219,21 +220,23 @@ function loadJsonStrict(filePath, fallbackOnEnoent) {
   }
 }
 
-function saveJson(filePath, value, instanceId, { mode, compact = false } = {}) {
+function saveJson(filePath, value, instanceId, { mode, compact = false, renameBudgetMs } = {}) {
   const text = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
-  saveText(filePath, text, instanceId, mode);
+  saveText(filePath, text, instanceId, { mode, renameBudgetMs });
 }
 
-function saveText(filePath, text, instanceId, mode) {
+function saveText(filePath, text, instanceId, { mode, renameBudgetMs } = {}) {
   const owner = JOB_ID_PATTERN.test(instanceId ?? "") ? instanceId : "tmp";
   const tmp = `${filePath}.${owner}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  const cleanupDeadline = renameBudgetMs === undefined ? Infinity : performance.now() + renameBudgetMs;
   try {
     fs.writeFileSync(tmp, text, { encoding: "utf8", mode, flag: "wx" });
-    retryFileOperation(() => fs.renameSync(tmp, filePath), 1000);
+    retryFileOperation(() => fs.renameSync(tmp, filePath), renameBudgetMs ?? 1000);
   } catch (error) {
     if (error.code !== "EEXIST" || error.syscall !== "open") {
       try {
-        removeFileWithRetry(tmp);
+        // An explicit retry budget also caps cleanup of a failed write.
+        removeFileWithRetry(tmp, Math.min(300, Math.max(0, cleanupDeadline - performance.now())));
       } catch (cleanupError) {
         throw new AggregateError([error, cleanupError], `Could not write ${path.basename(filePath)} or remove its temporary file`);
       }
@@ -420,6 +423,7 @@ function releaseLockFile(filePath) {
 }
 
 function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
+  const resolvedLockPath = path.resolve(lockPath);
   // Publish the owner and acquire the lock in one filesystem operation.
   const candidate = `${lockPath}.${instanceId}`;
   fs.writeFileSync(candidate, instanceId);
@@ -433,7 +437,7 @@ function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
         // A delete-pending NTFS link can still block publication of the next owner.
         if (err.code !== "EEXIST" && !TRANSIENT_FILE_ERRORS.has(err.code)) throw err;
         const owner = loadLockOwner(lockPath);
-        if (owner && !isPidAlive(ownerPid(owner))) {
+        if (owner && (!isPidAlive(ownerPid(owner)) || (owner === instanceId && !activeLocks.has(resolvedLockPath)))) {
           reclaimLock(lockPath, candidate, owner, `${lockPath}.${owner}.reclaim`, instanceId);
         }
         const remainingMs = deadline - Date.now();
@@ -441,9 +445,11 @@ function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
         Atomics.wait(FILE_WAIT, 0, 0, Math.min(15 + Math.random() * 10, remainingMs));
       }
     }
+    activeLocks.add(resolvedLockPath);
     try {
       return update();
     } finally {
+      activeLocks.delete(resolvedLockPath);
       releaseLockFile(lockPath);
     }
   } finally {
@@ -501,7 +507,11 @@ function reclaimLock(lockPath, candidate, owner, reclaimPath, instanceId, readOw
     if (readOwner(lockPath) === owner) releaseLockFile(lockPath);
   } finally {
     // Unlike contention checks, the release check has no outer retry loop.
-    if (loadLockOwner(reclaimPath, 300) === instanceId) releaseLockFile(reclaimPath);
+    try {
+      if (loadLockOwner(reclaimPath, 300) === instanceId) releaseLockFile(reclaimPath);
+    } catch (error) {
+      process.emitWarning(`Could not release ${path.basename(reclaimPath)} (${error.code || error.name}).`);
+    }
   }
 }
 
@@ -971,7 +981,7 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function writeLaunchError(jobId, whipCount, message) {
-    saveText(launchErrorPath(jobId, whipCount), sliceResponseText(String(message).trim(), 500), instanceId, 0o600);
+    saveText(launchErrorPath(jobId, whipCount), sliceResponseText(String(message).trim(), 500), instanceId, { mode: 0o600 });
   }
 
   function readLaunchError(jobId, whipCount) {
@@ -1014,7 +1024,7 @@ function createJobStore({ dataDir, instanceId }) {
     const name = signalName(job.jobId, job.whipCount);
     if (!name || !isTerminalStatus(job.status)) return;
     const signal = completionSignal(job);
-    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId, { compact: true });
+    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId, { compact: true, renameBudgetMs: 200 });
     return signal;
   }
 
@@ -1025,7 +1035,7 @@ function createJobStore({ dataDir, instanceId }) {
       } catch (error) {
         const code = error.code ?? error.errors?.[0]?.code;
         if (attempt >= attempts || !SIGNAL_WRITE_RETRY_ERRORS.has(code)) throw error;
-        Atomics.wait(FILE_WAIT, 0, 0, 50 * attempt);
+        Atomics.wait(FILE_WAIT, 0, 0, 20 * attempt);
       }
     }
   }
@@ -1043,11 +1053,17 @@ function createJobStore({ dataDir, instanceId }) {
     const name = signalName(jobId, whipCount);
     if (!name) throw new Error("Invalid job ID or whip count.");
     const timeoutMs = Math.max(0, Math.min(50, Number(waitSeconds) || 0)) * 1000;
-    const monitor = createJobsMonitor();
+    const monitor = createJobsMonitor(loadJobsStrict);
     const readResult = (force = false) => {
       const signal = readCompletionSignal(jobId, whipCount);
       if (signal) return signal;
-      const job = monitor.readIfChanged(force)?.find((record) =>
+      let jobs;
+      try {
+        jobs = monitor.readIfChanged(force);
+      } catch {
+        return undefined;
+      }
+      const job = jobs?.find((record) =>
         record.jobId === jobId && record.whipCount === whipCount && isTerminalStatus(record.status));
       if (job) return completionSignal(job);
     };
@@ -1157,8 +1173,8 @@ function createJobStore({ dataDir, instanceId }) {
     }
   }
 
-  function updateJobsLocked(change, afterCommit) {
-    return withFileLock(JOBS_LOCK, instanceId, () => {
+  function updateJobsLocked(change, { beforeRelease } = {}) {
+    const committed = withFileLock(JOBS_LOCK, instanceId, () => {
       const jobs = loadJobsStrict();
       const previousIds = new Set(jobs.map((job) => job.jobId));
       const signals = change(jobs);
@@ -1169,22 +1185,25 @@ function createJobStore({ dataDir, instanceId }) {
       const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
       saveJson(JOBS_FILE, retained, instanceId, { compact: true });
+      beforeRelease?.();
       for (const job of retained) previousIds.delete(job.jobId);
-      if (previousIds.size > 0) {
-        afterJobsCommit(() => {
-          for (const file of fs.readdirSync(SIGNALS_DIR)) {
-            const match = /^([\w-]+)\.w\d+\.(?:(?:abort\.|hb\.)?json|launch-err\.txt)$/.exec(file);
-            if (match && previousIds.has(match[1])) {
-              afterJobsCommit(() => removeFileWithRetry(path.join(SIGNALS_DIR, file)), "evicted signal cleanup");
-            }
-          }
-        }, "signal directory read");
-      }
-      for (const job of signals) {
-        afterJobsCommit(() => writeCompletionSignalWithRetry(job), "completion signal write");
-      }
-      afterCommit?.();
+      return { evictedIds: previousIds, signals };
     });
+    if (!committed) return;
+    const { evictedIds, signals } = committed;
+    if (evictedIds.size > 0) {
+      afterJobsCommit(() => {
+        for (const file of fs.readdirSync(SIGNALS_DIR)) {
+          const match = /^([\w-]+)\.w\d+\.(?:(?:abort\.|hb\.)?json|launch-err\.txt)$/.exec(file);
+          if (match && evictedIds.has(match[1])) {
+            afterJobsCommit(() => removeFileWithRetry(path.join(SIGNALS_DIR, file)), "evicted signal cleanup");
+          }
+        }
+      }, "signal directory read");
+    }
+    for (const job of signals) {
+      afterJobsCommit(() => writeCompletionSignalWithRetry(job), "completion signal write");
+    }
   }
 
   function reconcileStaleJobs({ now = Date.now(), relaunchUnclaimed } = {}) {
@@ -1216,15 +1235,14 @@ function createJobStore({ dataDir, instanceId }) {
         recovered.push(finishJobRecord(job, "aborted", error, "abort", error));
       }
       return recovered.length ? recovered : undefined;
-    }, () => {
-      for (const { jobId, whipCount, nonce } of sidecars) {
-        if (!signalName(jobId, whipCount)) continue;
-        if (nonce) afterJobsCommit(() => removeTurnInput(jobId, whipCount, nonce), "abandoned turn input cleanup");
-        afterJobsCommit(() => removeAbortSignal(jobId, whipCount), "stale abort signal cleanup");
-        afterJobsCommit(() => removeHeartbeat(jobId, whipCount), "stale heartbeat cleanup");
-        afterJobsCommit(() => removeLaunchError(jobId, whipCount), "launch error cleanup");
-      }
     });
+    for (const { jobId, whipCount, nonce } of sidecars) {
+      if (!signalName(jobId, whipCount)) continue;
+      if (nonce) afterJobsCommit(() => removeTurnInput(jobId, whipCount, nonce), "abandoned turn input cleanup");
+      afterJobsCommit(() => removeAbortSignal(jobId, whipCount), "stale abort signal cleanup");
+      afterJobsCommit(() => removeHeartbeat(jobId, whipCount), "stale heartbeat cleanup");
+      afterJobsCommit(() => removeLaunchError(jobId, whipCount), "launch error cleanup");
+    }
     return { recoveredCount: recovered.length, unclaimed };
   }
 

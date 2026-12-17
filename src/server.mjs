@@ -162,13 +162,13 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
     if (launchNonce) {
       delete job.launchNonce;
       delete job.launchDeadlineAt;
-      cleanup = () => store.removeTurnInput(jobId, whipCount, launchNonce);
+      cleanup = { whipCount, launchNonce };
       result = { ok: true, message: `已中止尚未启动的任务 (${jobId})` };
       return [finishJobRecord(job, "aborted", reason, "abort", reason)];
     }
     if (!store.isJobOwnerAlive(job)) {
       const message = `后台 Runner 已退出，已将任务 (${jobId}) 标记为中止`;
-      cleanup = () => store.removeAbortSignal(jobId, whipCount);
+      cleanup = { whipCount };
       result = { ok: true, message };
       return [finishJobRecord(job, "aborted", message, "abort", message)];
     }
@@ -182,7 +182,13 @@ function abortJob(jobId, sessionId, reason, expectedWhipCount) {
     result = { ok: true, message: `已提交急停请求 (${jobId})，等待后台 Runner 响应` };
     return [];
   });
-  if (cleanup) cleanupJobSidecar(cleanup);
+  if (cleanup) {
+    const { whipCount, launchNonce } = cleanup;
+    if (launchNonce) cleanupJobSidecar(() => store.removeTurnInput(jobId, whipCount, launchNonce));
+    cleanupJobSidecar(() => store.removeAbortSignal(jobId, whipCount));
+    cleanupJobSidecar(() => store.removeHeartbeat(jobId, whipCount));
+    cleanupJobSidecar(() => store.removeLaunchError(jobId, whipCount));
+  }
   return result;
 }
 

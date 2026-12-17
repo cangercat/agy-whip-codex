@@ -18,6 +18,7 @@ const PROGRESS_FIELDS = [
 ];
 const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN"]);
 const DEFAULT_ABORT_REASON = "任务已被中止";
+const INLINE_HEARTBEAT_INTERVAL_MS = 30_000;
 const LOST_OWNERSHIP_REASON = "任务记录已被回收，后台 Runner 已停止执行";
 
 function readOptions() {
@@ -94,7 +95,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
         delete target.launchDeadlineAt;
         claimed = target;
         return [];
-      }, monitor.markWritten);
+      }, { beforeRelease: monitor.markWritten });
       if (!claimed) return;
       liveJob = claimed;
       break;
@@ -105,6 +106,7 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   }
 
   let client;
+  let lastInlineHeartbeatAt = Date.parse(liveJob.heartbeatAt);
   let dirty = false;
   let finalized = false;
   let progressInterval;
@@ -135,17 +137,21 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
     });
   }
 
-  function flushProgress(heartbeatAt) {
+  function flushProgress(heartbeatAt, refreshHeartbeat = false) {
     let owned;
-    if (dirty) {
+    if (dirty || refreshHeartbeat) {
       store.updateJobs((jobs) => {
         const target = jobs.find(ownsTurn);
         if (!target) return;
         owned = true;
-        copyProgress(target, liveJob);
-        target.updatedAt = target.heartbeatAt = heartbeatAt;
+        if (dirty) {
+          copyProgress(target, liveJob);
+          target.updatedAt = heartbeatAt;
+        }
+        target.heartbeatAt = heartbeatAt;
         return [];
-      }, monitor.markWritten);
+      }, { beforeRelease: monitor.markWritten });
+      if (owned) lastInlineHeartbeatAt = Date.parse(heartbeatAt);
       dirty = false;
     } else {
       const jobs = monitor.readIfChanged();
@@ -257,13 +263,15 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
   function saveProgress() {
     if (finalized || shutdown) return;
     const heartbeatAt = new Date().toISOString();
+    let refreshHeartbeat = false;
     try {
       store.writeHeartbeat(jobId, whipCount, RUNNER_INSTANCE_ID, heartbeatAt);
     } catch (error) {
       warn("heartbeat persistence", error);
+      refreshHeartbeat = Date.now() - lastInlineHeartbeatAt >= INLINE_HEARTBEAT_INTERVAL_MS;
     }
     try {
-      flushProgress(heartbeatAt);
+      flushProgress(heartbeatAt, refreshHeartbeat);
     } catch (error) {
       warn("progress persistence", error);
     }
@@ -369,7 +377,11 @@ async function run({ dataDir, jobId, whipCount, launchNonce }) {
       await prepareWorktree(liveJob, {
         worktreesDir: store.WORKTREES_DIR,
         onEvent,
-        onPersist: (job) => onProgress(job, { immediate: true }),
+        onPersist() {
+          // Git must not create a checkout until its path is recorded.
+          dirty = true;
+          flushProgress(new Date().toISOString());
+        },
         isCancelled: () => liveJob.cancelRequested || Boolean(shutdown),
       });
     }
