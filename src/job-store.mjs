@@ -176,41 +176,64 @@ const RUNNER_HEARTBEAT_STALE_MS = 120_000;
 const JOB_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const NONCE_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;
 const TURN_INPUT_PATTERN = /^[a-zA-Z0-9_-]+\.w\d+\.[a-zA-Z0-9_-]{1,64}\.json(?:\.[a-zA-Z0-9_-]+\.[a-f0-9]+\.tmp)?$/;
-const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
-const SIGNAL_WRITE_RETRY_ERRORS = new Set(["EBUSY", "EPERM", "EACCES", "EINTR", "EAGAIN", "EMFILE", "ENFILE"]);
+const TRANSIENT_FILE_ERRORS = new Set(["EBUSY", "EPERM", "EACCES"]);
+const TRANSIENT_SIGNAL_ERRORS = new Set(["ENOENT", ...TRANSIENT_FILE_ERRORS]);
+const SIGNAL_WRITE_RETRY_ERRORS = new Set([...TRANSIENT_FILE_ERRORS, "EINTR", "EAGAIN", "EMFILE", "ENFILE"]);
+const FILE_WAIT = new Int32Array(new SharedArrayBuffer(4));
 const RATE_LIMITS_FIELDS = ["primary", "secondary", "credits"];
 const RATE_LIMITS_LOCK_WAIT_MS = 500;
 
+function retryFileOperation(operation, budgetMs = 1500) {
+  const deadline = performance.now() + budgetMs;
+  let delay = 15;
+  while (true) {
+    try {
+      return operation();
+    } catch (error) {
+      const remaining = deadline - performance.now();
+      if (!TRANSIENT_FILE_ERRORS.has(error.code) || remaining <= 0) throw error;
+      Atomics.wait(FILE_WAIT, 0, 0, Math.min(remaining, delay + Math.random() * 10));
+      delay = Math.min(250, delay * 2);
+    }
+  }
+}
+
+function removeFileWithRetry(filePath, budgetMs = 300) {
+  retryFileOperation(() => fs.rmSync(filePath, { force: true }), budgetMs);
+}
+
 function loadJson(filePath, fallback) {
   try {
-    if (fs.existsSync(filePath)) {
-      return JSON.parse(fs.readFileSync(filePath, "utf8"));
-    }
+    return loadJsonStrict(filePath, fallback);
   } catch {
-    // Ignore corrupt state file
+    return fallback;
   }
-  return fallback;
 }
 
 function loadJsonStrict(filePath, fallbackOnEnoent) {
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return JSON.parse(retryFileOperation(() => fs.readFileSync(filePath, "utf8"), 300));
   } catch (error) {
     if (error.code === "ENOENT" && arguments.length > 1) return fallbackOnEnoent;
     throw error;
   }
 }
 
-function saveJson(filePath, value, instanceId, { mode } = {}) {
+function saveJson(filePath, value, instanceId, { mode, compact = false } = {}) {
+  const text = compact ? JSON.stringify(value) : JSON.stringify(value, null, 2);
+  saveText(filePath, text, instanceId, mode);
+}
+
+function saveText(filePath, text, instanceId, mode) {
   const owner = JOB_ID_PATTERN.test(instanceId ?? "") ? instanceId : "tmp";
   const tmp = `${filePath}.${owner}.${crypto.randomBytes(8).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { encoding: "utf8", mode, flag: "wx" });
-    fs.renameSync(tmp, filePath);
+    fs.writeFileSync(tmp, text, { encoding: "utf8", mode, flag: "wx" });
+    retryFileOperation(() => fs.renameSync(tmp, filePath), 1000);
   } catch (error) {
     if (error.code !== "EEXIST" || error.syscall !== "open") {
       try {
-        fs.rmSync(tmp, { force: true });
+        removeFileWithRetry(tmp);
       } catch (cleanupError) {
         throw new AggregateError([error, cleanupError], `Could not write ${path.basename(filePath)} or remove its temporary file`);
       }
@@ -387,11 +410,19 @@ function ownerPid(instanceId) {
   return typeof instanceId === "string" ? Number(instanceId.match(/^inst_(\d+)_/)?.[1]) || 0 : 0;
 }
 
+function releaseLockFile(filePath) {
+  try {
+    removeFileWithRetry(filePath);
+  } catch (error) {
+    // A cleanup error must not turn a committed update into a failed transaction.
+    process.emitWarning(`Could not release ${path.basename(filePath)} (${error.code || error.name}).`);
+  }
+}
+
 function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
   // Publish the owner and acquire the lock in one filesystem operation.
   const candidate = `${lockPath}.${instanceId}`;
   fs.writeFileSync(candidate, instanceId);
-  const wait = new Int32Array(new SharedArrayBuffer(4));
   const deadline = Date.now() + waitMs;
   try {
     while (true) {
@@ -399,32 +430,33 @@ function withFileLock(lockPath, instanceId, update, waitMs = 5000) {
         fs.linkSync(candidate, lockPath);
         break;
       } catch (err) {
-        if (err.code !== "EEXIST") throw err;
+        // A delete-pending NTFS link can still block publication of the next owner.
+        if (err.code !== "EEXIST" && !TRANSIENT_FILE_ERRORS.has(err.code)) throw err;
         const owner = loadLockOwner(lockPath);
         if (owner && !isPidAlive(ownerPid(owner))) {
           reclaimLock(lockPath, candidate, owner, `${lockPath}.${owner}.reclaim`, instanceId);
         }
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 0) throw new Error(`Timed out acquiring ${path.basename(lockPath)}`);
-        Atomics.wait(wait, 0, 0, Math.min(15, remainingMs));
+        Atomics.wait(FILE_WAIT, 0, 0, Math.min(15 + Math.random() * 10, remainingMs));
       }
     }
     try {
       return update();
     } finally {
-      fs.rmSync(lockPath);
+      releaseLockFile(lockPath);
     }
   } finally {
-    fs.rmSync(candidate);
+    releaseLockFile(candidate);
   }
 }
 
-function loadLockOwner(lockPath) {
+function loadLockOwner(lockPath, retryMs = 0) {
   try {
-    const owner = fs.readFileSync(lockPath, "utf8");
+    const owner = retryFileOperation(() => fs.readFileSync(lockPath, "utf8"), retryMs);
     return /^inst_\d+_[a-f0-9]+$/.test(owner) ? owner : undefined;
   } catch (err) {
-    if (err.code !== "ENOENT") throw err;
+    if (!TRANSIENT_SIGNAL_ERRORS.has(err.code)) throw err;
     return undefined;
   }
 }
@@ -437,7 +469,13 @@ function loadStaleReclaimOwner(reclaimPath) {
     // Use the age threshold for unreadable claims as well as legacy empty claims.
   }
   if (owner) return isPidAlive(ownerPid(owner)) ? undefined : owner;
-  const stat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
+  let stat;
+  try {
+    stat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
+  } catch (error) {
+    if (!TRANSIENT_SIGNAL_ERRORS.has(error.code)) throw error;
+    return;
+  }
   if (stat && Date.now() - stat.mtimeMs >= 2000) {
     return `unreadable:${stat.ino}:${stat.ctimeMs}:${stat.mtimeMs}`;
   }
@@ -447,6 +485,7 @@ function reclaimLock(lockPath, candidate, owner, reclaimPath, instanceId, readOw
   try {
     fs.linkSync(candidate, reclaimPath);
   } catch (error) {
+    if (TRANSIENT_FILE_ERRORS.has(error.code)) return;
     if (error.code !== "EEXIST") throw error;
     const staleOwner = loadStaleReclaimOwner(reclaimPath);
     if (staleOwner) {
@@ -459,9 +498,10 @@ function reclaimLock(lockPath, candidate, owner, reclaimPath, instanceId, readOw
     return;
   }
   try {
-    if (readOwner(lockPath) === owner) fs.rmSync(lockPath, { force: true });
+    if (readOwner(lockPath) === owner) releaseLockFile(lockPath);
   } finally {
-    if (loadLockOwner(reclaimPath) === instanceId) fs.rmSync(reclaimPath, { force: true });
+    // Unlike contention checks, the release check has no outer retry loop.
+    if (loadLockOwner(reclaimPath, 300) === instanceId) releaseLockFile(reclaimPath);
   }
 }
 
@@ -866,17 +906,103 @@ function createJobStore({ dataDir, instanceId }) {
     return Array.isArray(records) ? records.map(sanitizeJob).filter(Boolean) : [];
   }
 
+  function jobsFileStamp() {
+    try {
+      const stat = fs.statSync(JOBS_FILE, { bigint: true, throwIfNoEntry: false });
+      return stat ? `${stat.ino}:${stat.mtimeNs}:${stat.size}` : "missing";
+    } catch {
+      return undefined;
+    }
+  }
+
+  function createJobsMonitor(read = loadJobs) {
+    let stamp;
+    let lastReadAt = -Infinity;
+
+    // Capture our own writes before releasing the lock so a subsequent edit cannot be missed.
+    function markWritten() {
+      stamp = jobsFileStamp();
+      lastReadAt = Date.now();
+    }
+
+    function readIfChanged(force = false) {
+      if (!force && Date.now() - lastReadAt < 4000) return;
+      const next = jobsFileStamp();
+      if (!force && (next === undefined || next === stamp)) return;
+      lastReadAt = Date.now();
+      const jobs = read();
+      if (next !== undefined) stamp = next;
+      return jobs;
+    }
+
+    return { markWritten, readIfChanged };
+  }
+
   function isJobOwnerAlive(job, now = Date.now()) {
     if (job.ownerInstanceId === instanceId) return true;
     if (!isPidAlive(ownerPid(job.ownerInstanceId))) return false;
     return !isRunnerHeartbeatStale(job, now);
   }
 
-  // A claimed runner refreshes heartbeatAt every two seconds. A long-stale heartbeat means the
-  // recorded PID now belongs to an unrelated process (Windows reuses PIDs aggressively).
+  function heartbeatPath(jobId, whipCount) {
+    return path.join(SIGNALS_DIR, turnSignalStem(jobId, whipCount) + ".hb.json");
+  }
+
+  function writeHeartbeat(jobId, whipCount, ownerInstanceId, heartbeatAt) {
+    const beat = { ownerInstanceId, pid: process.pid, heartbeatAt };
+    saveJson(heartbeatPath(jobId, whipCount), beat, instanceId, { compact: true });
+  }
+
+  function readHeartbeat(jobId, whipCount) {
+    if (!signalName(jobId, whipCount)) return;
+    try {
+      return loadJsonStrict(heartbeatPath(jobId, whipCount), undefined);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+  }
+
+  function removeHeartbeat(jobId, whipCount) {
+    removeFileWithRetry(heartbeatPath(jobId, whipCount));
+  }
+
+  function launchErrorPath(jobId, whipCount) {
+    return path.join(SIGNALS_DIR, turnSignalStem(jobId, whipCount) + ".launch-err.txt");
+  }
+
+  function writeLaunchError(jobId, whipCount, message) {
+    saveText(launchErrorPath(jobId, whipCount), sliceResponseText(String(message).trim(), 500), instanceId, 0o600);
+  }
+
+  function readLaunchError(jobId, whipCount) {
+    if (!signalName(jobId, whipCount)) return;
+    try {
+      const file = launchErrorPath(jobId, whipCount);
+      return retryFileOperation(() => fs.readFileSync(file, "utf8"), 300).trim().slice(0, 500);
+    } catch {
+      // Launch diagnostics are optional.
+    }
+  }
+
+  function removeLaunchError(jobId, whipCount) {
+    removeFileWithRetry(launchErrorPath(jobId, whipCount));
+  }
+
+  // Windows reuses PIDs aggressively. Older runners only refresh the inline timestamp.
   function isRunnerHeartbeatStale(job, now = Date.now()) {
-    if (job.status !== "running" || job.launchNonce || !job.heartbeatAt) return false;
-    const beat = Date.parse(job.heartbeatAt);
+    if (job.status !== "running" || job.launchNonce) return false;
+    let beat = Date.parse(job.heartbeatAt);
+    let hb;
+    try {
+      hb = readHeartbeat(job.jobId, job.whipCount);
+    } catch (error) {
+      // A temporarily unreadable heartbeat is not evidence of a dead runner.
+      if (TRANSIENT_FILE_ERRORS.has(error.code)) return false;
+      throw error;
+    }
+    if (job.ownerInstanceId && hb?.ownerInstanceId === job.ownerInstanceId && validTimestamp(hb.heartbeatAt)) {
+      beat = Math.max(Number.isFinite(beat) ? beat : -Infinity, Date.parse(hb.heartbeatAt));
+    }
     return Number.isFinite(beat) && now - beat > RUNNER_HEARTBEAT_STALE_MS;
   }
 
@@ -888,19 +1014,18 @@ function createJobStore({ dataDir, instanceId }) {
     const name = signalName(job.jobId, job.whipCount);
     if (!name || !isTerminalStatus(job.status)) return;
     const signal = completionSignal(job);
-    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId);
+    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId, { compact: true });
     return signal;
   }
 
   function writeCompletionSignalWithRetry(job, attempts = 3) {
-    const wait = new Int32Array(new SharedArrayBuffer(4));
     for (let attempt = 1; ; attempt++) {
       try {
         return writeCompletionSignal(job);
       } catch (error) {
         const code = error.code ?? error.errors?.[0]?.code;
         if (attempt >= attempts || !SIGNAL_WRITE_RETRY_ERRORS.has(code)) throw error;
-        Atomics.wait(wait, 0, 0, 50 * attempt);
+        Atomics.wait(FILE_WAIT, 0, 0, 50 * attempt);
       }
     }
   }
@@ -918,14 +1043,15 @@ function createJobStore({ dataDir, instanceId }) {
     const name = signalName(jobId, whipCount);
     if (!name) throw new Error("Invalid job ID or whip count.");
     const timeoutMs = Math.max(0, Math.min(50, Number(waitSeconds) || 0)) * 1000;
-    const readResult = () => {
+    const monitor = createJobsMonitor();
+    const readResult = (force = false) => {
       const signal = readCompletionSignal(jobId, whipCount);
       if (signal) return signal;
-      const job = loadJobs().find((record) =>
+      const job = monitor.readIfChanged(force)?.find((record) =>
         record.jobId === jobId && record.whipCount === whipCount && isTerminalStatus(record.status));
       if (job) return completionSignal(job);
     };
-    const existing = readResult();
+    const existing = readResult(true);
     if (existing || !timeoutMs) return existing;
 
     let watcher;
@@ -935,7 +1061,7 @@ function createJobStore({ dataDir, instanceId }) {
       return await new Promise((resolve, reject) => {
         function check(deadline = false) {
           try {
-            const result = readResult();
+            const result = readResult(deadline);
             if (result || deadline) resolve(result);
           } catch (error) {
             reject(error);
@@ -977,7 +1103,7 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function removeTurnInput(jobId, whipCount, nonce) {
-    fs.rmSync(turnInputPath(jobId, whipCount, nonce), { force: true });
+    removeFileWithRetry(turnInputPath(jobId, whipCount, nonce));
   }
 
   function sweepExpiredTurnInputs(maxAgeMs = 3_600_000) {
@@ -1010,7 +1136,7 @@ function createJobStore({ dataDir, instanceId }) {
   function writeAbortSignal(jobId, whipCount, payload) {
     const signal = sanitizeAbortSignal(payload);
     if (!signal) throw new Error("Invalid abort signal.");
-    saveJson(abortSignalPath(jobId, whipCount), signal, instanceId);
+    saveJson(abortSignalPath(jobId, whipCount), signal, instanceId, { compact: true });
     return signal;
   }
 
@@ -1019,7 +1145,7 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function removeAbortSignal(jobId, whipCount) {
-    fs.rmSync(abortSignalPath(jobId, whipCount), { force: true });
+    removeFileWithRetry(abortSignalPath(jobId, whipCount));
   }
 
   function afterJobsCommit(action, operation) {
@@ -1029,10 +1155,6 @@ function createJobStore({ dataDir, instanceId }) {
       // The disk record is authoritative even if a sidecar cannot be published or removed.
       process.emitWarning("jobs.json committed; " + operation + " failed (" + (error.code || error.name) + ").");
     }
-  }
-
-  function updateJobs(change) {
-    return updateJobsLocked(change);
   }
 
   function updateJobsLocked(change, afterCommit) {
@@ -1046,14 +1168,14 @@ function createJobStore({ dataDir, instanceId }) {
       let terminalCount = 0;
       const retained = jobs.filter((job) => job.status === "running" || job.worktreePath || isLiveForeignJob(job) ||
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
-      saveJson(JOBS_FILE, retained, instanceId);
+      saveJson(JOBS_FILE, retained, instanceId, { compact: true });
       for (const job of retained) previousIds.delete(job.jobId);
       if (previousIds.size > 0) {
         afterJobsCommit(() => {
           for (const file of fs.readdirSync(SIGNALS_DIR)) {
-            const match = /^([\w-]+)\.w\d+(?:\.abort)?\.json$/.exec(file);
+            const match = /^([\w-]+)\.w\d+\.(?:(?:abort\.|hb\.)?json|launch-err\.txt)$/.exec(file);
             if (match && previousIds.has(match[1])) {
-              afterJobsCommit(() => fs.rmSync(path.join(SIGNALS_DIR, file), { force: true }), "evicted signal cleanup");
+              afterJobsCommit(() => removeFileWithRetry(path.join(SIGNALS_DIR, file)), "evicted signal cleanup");
             }
           }
         }, "signal directory read");
@@ -1078,7 +1200,9 @@ function createJobStore({ dataDir, instanceId }) {
             if (relaunchUnclaimed) unclaimed.push(job);
             continue;
           }
-          error = "后台 Codex Runner 未能在期限内启动";
+          // Another detached runner may still claim this nonce until its deadline.
+          const detail = readLaunchError(job.jobId, job.whipCount);
+          error = detail ? "后台 Codex Runner 启动失败: " + detail : "后台 Codex Runner 未能在期限内启动";
         } else if (!isJobOwnerAlive(job, now)) {
           error = isRunnerHeartbeatStale(job, now)
             ? "后台 Codex Runner 心跳超时，运行中的任务已标记为中断"
@@ -1097,6 +1221,8 @@ function createJobStore({ dataDir, instanceId }) {
         if (!signalName(jobId, whipCount)) continue;
         if (nonce) afterJobsCommit(() => removeTurnInput(jobId, whipCount, nonce), "abandoned turn input cleanup");
         afterJobsCommit(() => removeAbortSignal(jobId, whipCount), "stale abort signal cleanup");
+        afterJobsCommit(() => removeHeartbeat(jobId, whipCount), "stale heartbeat cleanup");
+        afterJobsCommit(() => removeLaunchError(jobId, whipCount), "launch error cleanup");
       }
     });
     return { recoveredCount: recovered.length, unclaimed };
@@ -1108,10 +1234,12 @@ function createJobStore({ dataDir, instanceId }) {
     refreshSettings, loadSettingsStrict, updateSettingsLocked, enforceSandbox,
     loadCachedModels, isModelCacheStale, saveCachedModels,
     loadRateLimits, reserveRateLimitsOrder, commitRateLimitsObservation, recordRateLimitsFailure,
-    loadJobsStrict, loadJobs, isLiveForeignJob, isJobOwnerAlive, updateJobs, reconcileStaleJobs,
+    loadJobsStrict, loadJobs, createJobsMonitor, isLiveForeignJob, isJobOwnerAlive, updateJobs: updateJobsLocked, reconcileStaleJobs,
     signalName, writeCompletionSignal, readCompletionSignal, waitForTurnCompletion,
     turnInputPath, writeTurnInput, readTurnInput, removeTurnInput, sweepExpiredTurnInputs,
     abortSignalPath, writeAbortSignal, readAbortSignal, removeAbortSignal,
+    heartbeatPath, writeHeartbeat, readHeartbeat, removeHeartbeat, isRunnerHeartbeatStale,
+    launchErrorPath, writeLaunchError, readLaunchError, removeLaunchError,
   };
 }
 
