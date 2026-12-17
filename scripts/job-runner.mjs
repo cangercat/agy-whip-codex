@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { CodexAppServerClient, prepareWorktree } from "../src/codex-runtime.mjs";
-import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier } from "../src/job-store.mjs";
+import { addJobEvent, createJobStore, finishJobRecord, loadJson, normalizeServiceTier, withFileLock } from "../src/job-store.mjs";
 import { normalizeRateLimitsPayload } from "../src/rate-limits.mjs";
 
 const RUNNER_INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(3).toString("hex")}`;
@@ -58,7 +58,13 @@ async function ensureCompletionSignal(store, job) {
   // updateJobs already attempts publication after committing the terminal record.
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      if (!store.readCompletionSignal(job.jobId, job.whipCount)) store.writeCompletionSignal(job);
+      if (store.readCompletionSignal(job.jobId, job.whipCount)) return;
+      // A deletion may have won the lock since the terminal record was committed.
+      withFileLock(store.JOBS_LOCK, RUNNER_INSTANCE_ID, () => {
+        const current = store.loadJobsStrict().find((record) =>
+          record.jobId === job.jobId && record.whipCount === job.whipCount && record.status === job.status);
+        if (current) store.writeCompletionSignal(current, 50);
+      });
       return;
     } catch (error) {
       const code = error.code ?? error.errors?.[0]?.code;

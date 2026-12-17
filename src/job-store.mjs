@@ -467,14 +467,17 @@ function loadLockOwner(lockPath, retryMs = 0) {
   }
 }
 
-function loadStaleReclaimOwner(reclaimPath) {
+function loadStaleReclaimOwner(reclaimPath, instanceId) {
   let owner;
   try {
     owner = loadLockOwner(reclaimPath);
   } catch {
     // Use the age threshold for unreadable claims as well as legacy empty claims.
   }
-  if (owner) return isPidAlive(ownerPid(owner)) ? undefined : owner;
+  if (owner) {
+    if (!isPidAlive(ownerPid(owner)) || (owner === instanceId && !activeLocks.has(path.resolve(reclaimPath)))) return owner;
+    return;
+  }
   let stat;
   try {
     stat = fs.statSync(reclaimPath, { throwIfNoEntry: false });
@@ -493,19 +496,22 @@ function reclaimLock(lockPath, candidate, owner, reclaimPath, instanceId, readOw
   } catch (error) {
     if (TRANSIENT_FILE_ERRORS.has(error.code)) return;
     if (error.code !== "EEXIST") throw error;
-    const staleOwner = loadStaleReclaimOwner(reclaimPath);
+    const staleOwner = loadStaleReclaimOwner(reclaimPath, instanceId);
     if (staleOwner) {
       // Serialize removal of an abandoned claim too, so a contender cannot remove its replacement.
       const key = crypto.createHash("sha256")
         .update(path.basename(reclaimPath)).update("\0").update(staleOwner).digest("hex");
       const recoveryPath = path.join(path.dirname(reclaimPath), `${key}.reclaim`);
-      reclaimLock(reclaimPath, candidate, staleOwner, recoveryPath, instanceId, loadStaleReclaimOwner);
+      reclaimLock(reclaimPath, candidate, staleOwner, recoveryPath, instanceId, (file) => loadStaleReclaimOwner(file, instanceId));
     }
     return;
   }
+  const resolvedReclaimPath = path.resolve(reclaimPath);
+  activeLocks.add(resolvedReclaimPath);
   try {
     if (readOwner(lockPath) === owner) releaseLockFile(lockPath);
   } finally {
+    activeLocks.delete(resolvedReclaimPath);
     // Unlike contention checks, the release check has no outer retry loop.
     try {
       if (loadLockOwner(reclaimPath, 300) === instanceId) releaseLockFile(reclaimPath);
@@ -905,8 +911,8 @@ function createJobStore({ dataDir, instanceId }) {
     }) ?? loadRateLimits();
   }
 
-  function loadJobsStrict() {
-    const records = loadJsonStrict(JOBS_FILE, []);
+  function loadJobsStrict({ allowMissing = true } = {}) {
+    const records = allowMissing ? loadJsonStrict(JOBS_FILE, []) : loadJsonStrict(JOBS_FILE);
     if (!Array.isArray(records)) throw new Error("jobs.json must contain an array of job records.");
     return records.map(sanitizeJob).filter(Boolean);
   }
@@ -939,8 +945,8 @@ function createJobStore({ dataDir, instanceId }) {
       if (!force && Date.now() - lastReadAt < 4000) return;
       const next = jobsFileStamp();
       if (!force && (next === undefined || next === stamp)) return;
+      const jobs = read({ allowMissing: next === "missing" });
       lastReadAt = Date.now();
-      const jobs = read();
       if (next !== undefined) stamp = next;
       return jobs;
     }
@@ -1020,21 +1026,21 @@ function createJobStore({ dataDir, instanceId }) {
     return job.ownerInstanceId !== instanceId && isJobOwnerAlive(job);
   }
 
-  function writeCompletionSignal(job) {
+  function writeCompletionSignal(job, renameBudgetMs = 200) {
     const name = signalName(job.jobId, job.whipCount);
     if (!name || !isTerminalStatus(job.status)) return;
     const signal = completionSignal(job);
-    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId, { compact: true, renameBudgetMs: 200 });
+    saveJson(path.join(SIGNALS_DIR, name), signal, instanceId, { compact: true, renameBudgetMs });
     return signal;
   }
 
-  function writeCompletionSignalWithRetry(job, attempts = 3) {
+  function writeCompletionSignalWithRetry(job, deadline) {
     for (let attempt = 1; ; attempt++) {
       try {
-        return writeCompletionSignal(job);
+        return writeCompletionSignal(job, Math.max(0, deadline - performance.now()));
       } catch (error) {
         const code = error.code ?? error.errors?.[0]?.code;
-        if (attempt >= attempts || !SIGNAL_WRITE_RETRY_ERRORS.has(code)) throw error;
+        if (attempt >= 3 || !SIGNAL_WRITE_RETRY_ERRORS.has(code) || performance.now() + 20 * attempt >= deadline) throw error;
         Atomics.wait(FILE_WAIT, 0, 0, 20 * attempt);
       }
     }
@@ -1174,7 +1180,7 @@ function createJobStore({ dataDir, instanceId }) {
   }
 
   function updateJobsLocked(change, { beforeRelease } = {}) {
-    const committed = withFileLock(JOBS_LOCK, instanceId, () => {
+    const evictedIds = withFileLock(JOBS_LOCK, instanceId, () => {
       const jobs = loadJobsStrict();
       const previousIds = new Set(jobs.map((job) => job.jobId));
       const signals = change(jobs);
@@ -1186,12 +1192,17 @@ function createJobStore({ dataDir, instanceId }) {
         terminalCount++ < MAX_HISTORY_JOBS || finishing.get(job.jobId) === job.whipCount);
       saveJson(JOBS_FILE, retained, instanceId, { compact: true });
       beforeRelease?.();
+      // Serialize publication with deletion, sharing one retry budget across the batch.
+      const deadline = performance.now() + 150;
+      for (const job of signals) {
+        const now = performance.now();
+        if (now >= deadline) break;
+        afterJobsCommit(() => writeCompletionSignalWithRetry(job, Math.min(deadline, now + 50)), "completion signal write");
+      }
       for (const job of retained) previousIds.delete(job.jobId);
-      return { evictedIds: previousIds, signals };
+      return previousIds;
     });
-    if (!committed) return;
-    const { evictedIds, signals } = committed;
-    if (evictedIds.size > 0) {
+    if (evictedIds?.size > 0) {
       afterJobsCommit(() => {
         for (const file of fs.readdirSync(SIGNALS_DIR)) {
           const match = /^([\w-]+)\.w\d+\.(?:(?:abort\.|hb\.)?json|launch-err\.txt)$/.exec(file);
@@ -1200,9 +1211,6 @@ function createJobStore({ dataDir, instanceId }) {
           }
         }
       }, "signal directory read");
-    }
-    for (const job of signals) {
-      afterJobsCommit(() => writeCompletionSignalWithRetry(job), "completion signal write");
     }
   }
 
